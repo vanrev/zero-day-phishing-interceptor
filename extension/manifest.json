@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Zero-Day Phishing Interceptor",
+  "version": "1.0.0",
+  "description": "Explainable real-time browser protection against zero-day phishing URLs.",
+  "permissions": [
+    "webNavigation",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8000/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Zero-Day Phishing Interceptor"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}
