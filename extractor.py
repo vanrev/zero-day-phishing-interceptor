@@ -31,21 +31,23 @@ def is_ip(hostname: str) -> int:
     return 1 if re.match(ip_pattern, hostname) else 0
 
 def extract_features(url: str) -> dict:
-    """Normalizes scheme to match training data and extracts 20 lexical features."""
+    """Normalizes scheme while preserving root '/' to match training data."""
     raw_url = str(url).strip()
     target = raw_url if raw_url.startswith(("http://", "https://")) else "http://" + raw_url
 
-    # Strip scheme and trailing root slash to match phishing_urls.csv format
-    clean_url = re.sub(r"^https?://", "", raw_url, flags=re.IGNORECASE).rstrip("/")
+    # Strip scheme only; keep or append '/' so bare homepages match training data
+    clean_url = re.sub(r"^https?://", "", raw_url, flags=re.IGNORECASE)
+    if "/" not in clean_url:
+        clean_url += "/"
 
     try:
         url_parsed = urlparse(target)
         hostname = (url_parsed.netloc or "").split(":")[0].lower()
-        path = (url_parsed.path or "").rstrip("/")
+        path = url_parsed.path or "/"
     except ValueError:
         parts = clean_url.split("/", 1)
         hostname = parts[0].split(":")[0].lower()
-        path = "/" + parts[1] if len(parts) > 1 else ""
+        path = "/" + parts[1] if len(parts) > 1 else "/"
 
     url_digits = sum(c.isdigit() for c in clean_url)
     host_digits = sum(c.isdigit() for c in hostname)
