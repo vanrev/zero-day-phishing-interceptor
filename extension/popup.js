@@ -20,14 +20,18 @@ document.addEventListener("DOMContentLoaded", async () => {
     return;
   }
 
-  const isPhish = data.verdict === "phishing";
-  const pct = Math.round(data.probability * 100);
+  const verdict = data.verdict || "safe";
+  const badgeClass = verdict === "phishing" ? "danger" : verdict === "suspicious" ? "warning" : "safe";
+  const badgeLabel = verdict === "phishing" ? "PHISHING" : verdict === "suspicious" ? "SUSPICIOUS" : "SAFE";
+  const badgeStyle = verdict === "suspicious" ? 'style="background:#d97706;color:#fff;"' : "";
+  const rawProb = data.calibrated_prob ?? data.probability ?? 0;
+  const pct = Math.round(rawProb * 100);
   const reasons = (data.reasons || []).map((r) => `<li>${r}</li>`).join("");
 
   container.innerHTML = `
-    <div class="badge ${isPhish ? "danger" : "safe"}">${isPhish ? "PHISHING" : "LEGITIMATE"} (${pct}% Risk)</div>
+    <div class="badge ${badgeClass}" ${badgeStyle}>${badgeLabel} (${pct}% Risk)</div>
     <div class="url">${data.url}</div>
-    <strong>Top SHAP Contributors:</strong>
+    <strong>Top Explainability Contributors:</strong>
     <ul>${reasons || "<li>Normal URL structure</li>"}</ul>
     ${data.latency_ms ? `<div class="meta">Inference Latency: ${data.latency_ms} ms</div>` : ""}
   `;

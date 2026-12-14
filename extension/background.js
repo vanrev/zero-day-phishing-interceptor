@@ -1,12 +1,9 @@
-const API_URL = "http://127.0.0.1:8000/predict";
+const API_URL = "https://zero-day-phishing-interceptor.onrender.com/predict";
 
-async function sendWarningWithRetry(tabId, data, retries = 6) {
+async function sendWarningWithRetry(tabId, message, retries = 6) {
   for (let i = 0; i < retries; i++) {
     try {
-      await chrome.tabs.sendMessage(tabId, {
-        action: "SHOW_WARNING",
-        payload: data
-      });
+      await chrome.tabs.sendMessage(tabId, message);
       return;
     } catch (err) {
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -31,11 +28,15 @@ async function inspectUrl(tabId, url) {
     await chrome.storage.session.set({ [`tab_${tabId}`]: data });
 
     if (data.verdict === "phishing") {
-      await sendWarningWithRetry(tabId, data);
+      await sendWarningWithRetry(tabId, { action: "SHOW_WARNING", payload: data });
+    } else if (data.verdict === "suspicious") {
+      await sendWarningWithRetry(tabId, { action: "SHOW_CAUTION", payload: data });
     }
   } catch (e) {
     await chrome.storage.session.set({
-      [`tab_${tabId}`]: { error: "Backend API unreachable on 127.0.0.1:8000" }
+      [`tab_${tabId}`]: {
+        error: "Inference server is waking up or unreachable. Reload in 30 seconds."
+      }
     });
   }
 }

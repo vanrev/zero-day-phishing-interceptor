@@ -1,130 +1,143 @@
-import time
-from urllib.parse import urlparse
 import joblib
+import numpy as np
 import pandas as pd
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from extractor import extract_features
 
-app = FastAPI(title="Zero-Day Phishing Interceptor API")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+from extractor import extract_features, is_trusted_top5k, locate_suspicious_spans
 
-bundle = joblib.load("model_bundle.joblib")
-model, explainer, feature_names = bundle["model"], bundle["explainer"], bundle["features"]
+app = FastAPI(title="Zero-Day Phishing Interceptor API v2")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["POST", "GET"],
+    allow_headers=["*"],
+)
 
-# Strict root-domain allowlist (subdomains like www.google.com match; google.com.evil.xyz will NOT)
-TRUSTED_DOMAINS = {
-    "google.com", "google.co.in", "youtube.com", "youtu.be", "gmail.com",
-    "microsoft.com", "live.com", "office.com", "bing.com", "msn.com",
-    "github.com", "github.io", "gitlab.com", "stackoverflow.com",
-    "wikipedia.org", "wikimedia.org", "reddit.com", "linkedin.com",
-    "amazon.com", "amazon.in", "flipkart.com", "apple.com", "netflix.com",
-    "instagram.com", "facebook.com", "whatsapp.com", "x.com", "twitter.com",
-    "openai.com", "chatgpt.com", "claude.ai", "gemini.google.com",
-    "render.com", "vercel.app", "cloudflare.com", "mozilla.org"
-}
+bundle = joblib.load("model_bundle_v2.joblib")
+cb_model = bundle["catboost"]
+lgb_model = bundle["lightgbm"]
+ebm_model = bundle["ebm"]
+te = bundle["target_encoder"]
+meta_cal = bundle["meta_cal"]
+NUM_FEATS = bundle["numeric_features"]
+CAT_FEATS = bundle["categorical_features"]
+ALL_FEATS = bundle["feature_names"]
+TE_COLS = [f"{c}_te" for c in CAT_FEATS]
+Q0, Q1 = bundle["q0"], bundle["q1"]
 
-BLOCK_THRESHOLD = 0.75
-
-SHAP_TRANSLATIONS = {
-    "url_length": "Abnormally long URL string",
-    "hostname_length": "Unusually long domain/hostname length",
-    "path_length": "Excessively long URL directory path",
-    "count_dots": "High number of dots in the URL (domain spoofing pattern)",
-    "count_hyphens": "Excessive hyphens (often used to impersonate brand names)",
-    "count_at": "Contains '@' symbol used to obscure the true destination",
-    "count_qm": "Contains multiple query parameter separators ('?')",
-    "count_and": "Complex multi-parameter query chain ('&')",
-    "count_eq": "Suspicious key-value parameter structure ('=')",
-    "count_underscore": "Unusual use of underscores in the web address",
-    "count_slash": "Deep nested directory structure ('/')",
-    "count_digits": "High count of numeric characters in the link",
-    "digit_ratio_url": "Suspiciously high ratio of numbers in the URL",
-    "digit_ratio_host": "High concentration of numbers inside the hostname",
-    "count_subdomains": "Excessive subdomain depth (e.g., login.bank.fake.com)",
+REASON_TRANSLATIONS = {
+    "has_punycode_label": "Uses Punycode (xn--) encoding often abused in lookalike domain spoofing",
+    "uts39_mixed_script_level": "Mixes characters from different alphabets to mimic a trusted site",
+    "confusable_char_count": "Contains visually deceptive homoglyph characters",
+    "brand_in_subdomain_not_etld": "Places a well-known brand name in a subdomain to disguise the real host",
+    "max_brand_jw_sim_etld": "Domain name closely resembles a frequently impersonated brand (typosquatting)",
+    "is_free_hosting_subdomain": "Hosted on a free cloud-subdomain platform commonly abused for phishing",
+    "tld_te": "Uses a top-level domain (TLD) with elevated phishing abuse rates",
+    "public_suffix_te": "Uses a public suffix frequently associated with phishing campaigns",
+    "double_encoded_flag": "Uses double percent-encoding (%25) to conceal suspicious URL text",
+    "percent_encoded_chars": "Contains heavy percent-encoding obfuscating the web address",
+    "invisible_unicode_flag": "Contains hidden zero-width or directional Unicode characters",
     "has_ip_address": "Uses a raw IP address instead of a registered domain name",
-    "has_suspicious_keyword": "Contains high-risk credential keywords (e.g., login, verify, secure)",
-    "entropy_url": "High character randomness across the URL (machine-generated pattern)",
-    "entropy_host": "Randomized domain name structure (DGA indicator)",
-    "is_shortened": "Uses a URL shortening service that masks the final destination"
+    "is_shortened": "Uses a URL shortening service that hides the true destination",
+    "has_suspicious_keyword": "Contains credential-harvesting keywords (e.g., login, verify, banking)",
+    "subdomain_has_suspicious_token": "Embeds sensitive account keywords inside the subdomain structure",
+    "count_at": "Contains an '@' symbol that obscures the real destination server",
+    "entropy_url": "Exhibits unusually high character randomness typical of generated phishing links",
+    "in_tranco_1m": "Domain does not appear in the Tranco Top-1M established site ranking",
+    "url_length": "Unusually long URL structure commonly used to hide malicious paths",
 }
 
-# Minimum feature value required before displaying its warning text
-MIN_EXPLAIN_VALUE = {
-    "url_length": 50,
-    "hostname_length": 25,
-    "path_length": 20,
-    "count_dots": 3,
-    "count_hyphens": 2,
-    "count_at": 1,
-    "count_qm": 1,
-    "count_and": 2,
-    "count_eq": 2,
-    "count_underscore": 1,
-    "count_slash": 4,
-    "count_digits": 5,
-    "digit_ratio_url": 0.10,
-    "digit_ratio_host": 0.10,
-    "count_subdomains": 2,
-    "has_ip_address": 1,
-    "has_suspicious_keyword": 1,
-    "entropy_url": 4.2,
-    "entropy_host": 3.5,
-    "is_shortened": 1
+# Prevent zero/inactive features from appearing as explanations
+MIN_EXPLAIN = {
+    "has_punycode_label": 1, "uts39_mixed_script_level": 1, "confusable_char_count": 1,
+    "brand_in_subdomain_not_etld": 1, "max_brand_jw_sim_etld": 0.80, "is_free_hosting_subdomain": 1,
+    "double_encoded_flag": 1, "percent_encoded_chars": 2, "invisible_unicode_flag": 1,
+    "has_ip_address": 1, "is_shortened": 1, "has_suspicious_keyword": 1,
+    "subdomain_has_suspicious_token": 1, "count_at": 1, "entropy_url": 4.2, "url_length": 55,
 }
+
 
 class URLRequest(BaseModel):
     url: str
 
-def is_trusted_domain(url: str) -> bool:
-    target = url if url.startswith(("http://", "https://")) else "http://" + url
-    try:
-        host = (urlparse(target).netloc or "").split(":")[0].lower().rstrip(".")
-    except ValueError:
-        return False
-    return any(host == d or host.endswith("." + d) for d in TRUSTED_DOMAINS)
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "version": "2.0", "q0": Q0, "q1": Q1}
+
 
 @app.post("/predict")
 def predict_url(req: URLRequest):
-    start_time = time.perf_counter()
-
-    if is_trusted_domain(req.url):
-        latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    if is_trusted_top5k(req.url):
         return {
             "url": req.url,
+            "verdict": "safe",
             "probability": 0.01,
-            "verdict": "legitimate",
-            "reasons": ["Verified trusted root domain"],
-            "latency_ms": latency_ms
+            "calibrated_prob": 0.01,
+            "conformal_set": [0],
+            "reasons": [],
+            "top_reasons": [],
+            "deterministic_spans": [],
         }
 
-    features = extract_features(req.url)
-    df_features = pd.DataFrame([features])[feature_names]
+    feats = extract_features(req.url)
+    X_df = pd.DataFrame([feats])[ALL_FEATS]
+    for c in CAT_FEATS:
+        X_df[c] = X_df[c].astype(str)
 
-    prob = float(model.predict_proba(df_features)[0][1])
-    verdict = "phishing" if prob >= BLOCK_THRESHOLD else "legitimate"
+    X_num = X_df[NUM_FEATS].copy()
+    X_num[TE_COLS] = te.transform(X_df[CAT_FEATS])
 
-    shap_vals = explainer.shap_values(df_features)
-    instance_shap = shap_vals[0] if len(shap_vals.shape) == 2 else shap_vals
+    stack_in = np.column_stack([
+        cb_model.predict_proba(X_df)[:, 1],
+        lgb_model.predict_proba(X_num)[:, 1],
+        ebm_model.predict_proba(X_num)[:, 1],
+    ])
+    prob = float(meta_cal.predict_proba(stack_in)[0, 1])
 
-    contributions = [
-        (feat, val)
-        for feat, val in zip(feature_names, instance_shap)
-        if val > 0 and features.get(feat, 0) >= MIN_EXPLAIN_VALUE.get(feat, 0)
-    ]
+    # Mondrian 3-tier conformal gate
+    in_0 = prob <= Q0
+    in_1 = (1.0 - prob) <= Q1
+    cset = [y for y, keep in ((0, in_0), (1, in_1)) if keep]
+    if cset == [0]:
+        verdict = "safe"
+    elif cset == [1]:
+        verdict = "phishing"
+    else:
+        verdict = "suspicious"
+
+    # Native glass-box EBM exact additive attributions (0 ms SHAP overhead)
+    term_scores = ebm_model.eval_terms(X_num)[0]
+    contributions = []
+    for name, val in zip(ebm_model.term_names_, term_scores):
+        if " & " in name:  # skip raw 2D interaction labels in user-facing bullet list
+            continue
+        if val <= 0:
+            continue
+        raw_val = feats.get(name, 1)
+        if name == "in_tranco_1m" and raw_val == 1:
+            continue
+        if name in MIN_EXPLAIN and raw_val < MIN_EXPLAIN[name]:
+            continue
+        contributions.append((name, float(val)))
+
     contributions.sort(key=lambda x: x[1], reverse=True)
-
-    reasons = [SHAP_TRANSLATIONS.get(feat, feat) for feat, _ in contributions[:3]]
-    if not reasons and verdict == "phishing":
-        reasons = ["Anomalous lexical URL structure detected"]
-
-    latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    top_reasons = [
+        {"feature": f, "impact": round(v, 3), "text": REASON_TRANSLATIONS.get(f, f)}
+        for f, v in contributions[:3]
+    ]
+    plain_reasons = [r["text"] for r in top_reasons]
+    spans = locate_suspicious_spans(req.url) if verdict != "safe" else []
 
     return {
         "url": req.url,
-        "probability": round(prob, 3),
-        "verdict": verdict,
-        "reasons": reasons,
-        "latency_ms": latency_ms
+        "verdict": verdict,               # "safe" | "suspicious" | "phishing"
+        "probability": round(prob, 4),    # backward-compatible key
+        "calibrated_prob": round(prob, 4),
+        "conformal_set": cset,
+        "reasons": plain_reasons,         # backward-compatible key
+        "top_reasons": top_reasons,
+        "deterministic_spans": spans,
     }
