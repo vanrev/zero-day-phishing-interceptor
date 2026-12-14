@@ -30,6 +30,7 @@ FREE_HOSTING_SUFFIXES = {
     "pages.dev", "web.app", "vercel.app", "netlify.app", "workers.dev",
     "github.io", "firebaseapp.com", "herokuapp.com", "blogspot.com",
     "wixsite.com", "weebly.com", "000webhostapp.com", "azurewebsites.net",
+    "nip.io", "sslip.io", "onrender.com", "duckdns.org", "ngrok.io",
 }
 
 INVISIBLE_CODEPOINTS = {"\u200b", "\u200c", "\u200d", "\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\ufeff"}
@@ -145,7 +146,12 @@ def is_trusted_top5k(url: str) -> bool:
         return False
     ext = OFFLINE_TLD(host)
     etld1 = ext.top_domain_under_public_suffix
-    return bool(etld1 and etld1 in _TOP5K_ALLOWLIST and ext.suffix not in FREE_HOSTING_SUFFIXES)
+    return bool(
+        etld1
+        and etld1 in _TOP5K_ALLOWLIST
+        and ext.suffix not in FREE_HOSTING_SUFFIXES
+        and etld1 not in FREE_HOSTING_SUFFIXES
+    )
 
 
 CATEGORICAL_FEATURES = ["tld", "public_suffix"]
