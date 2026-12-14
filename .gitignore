@@ -4,3 +4,4 @@ data/
 *.parquet
 phishing_urls.csv
 legitphish.csv
+char_cnn_fp32.onnx

@@ -24,7 +24,6 @@ async function inspectUrl(tabId, url) {
     if (!res.ok) return;
     const data = await res.json();
 
-    // Save latest verdict for the toolbar popup
     await chrome.storage.session.set({ [`tab_${tabId}`]: data });
 
     if (data.verdict === "phishing") {
@@ -40,6 +39,12 @@ async function inspectUrl(tabId, url) {
     });
   }
 }
+
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (msg.action === "DOM_ESCALATION" && sender.tab && sender.tab.id != null) {
+    chrome.storage.session.set({ [`tab_${sender.tab.id}`]: msg.payload });
+  }
+});
 
 chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId !== 0) return;

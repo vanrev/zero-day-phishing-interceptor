@@ -1,4 +1,5 @@
 import time
+from urllib.parse import urlparse
 import joblib
 import numpy as np
 import pandas as pd
@@ -6,9 +7,17 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from extractor import extract_features, is_trusted_top5k, locate_suspicious_spans
+from char_cnn_utils import CharCNNOnnxRunner
+from extractor import (
+    OFFLINE_TLD,
+    _TOP_BRANDS,
+    _load_assets,
+    extract_features,
+    is_trusted_top5k,
+    locate_suspicious_spans,
+)
 
-app = FastAPI(title="Zero-Day Phishing Interceptor API v2")
+app = FastAPI(title="Zero-Day Phishing Interceptor API v3 (Hybrid Dual-Branch)")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -16,33 +25,28 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-bundle = joblib.load("model_bundle_v2.joblib")
+bundle = joblib.load("model_bundle_v3.joblib")
 cb_model = bundle["catboost"]
 lgb_model = bundle["lightgbm"]
 ebm_model = bundle["ebm"]
 te = bundle["target_encoder"]
-meta_cal = bundle["meta_cal"]
+META_COEF = np.asarray(bundle["meta_coef"], dtype=float)
+META_INTERCEPT = float(bundle["meta_intercept"])
+ISO_X = np.asarray(bundle["iso_x"], dtype=float)
+ISO_Y = np.asarray(bundle["iso_y"], dtype=float)
 NUM_FEATS = bundle["numeric_features"]
 CAT_FEATS = bundle["categorical_features"]
 ALL_FEATS = bundle["feature_names"]
 TE_COLS = [f"{c}_te" for c in CAT_FEATS]
-Q0, Q1 = bundle["q0"], bundle["q1"]
+Q0, Q1 = float(bundle["q0"]), float(bundle["q1"])
 
-# Version-independent calibration (immune to scikit-learn 1.9 vs 1.10 CalibratedClassifierCV changes)
-_cc = meta_cal.calibrated_classifiers_[0]
-_meta_lr = getattr(_cc.estimator, "estimator", _cc.estimator)
-_meta_iso = _cc.calibrators[0]
-META_COEF = np.asarray(_meta_lr.coef_[0], dtype=float)
-META_INTERCEPT = float(_meta_lr.intercept_[0])
-ISO_X = np.asarray(_meta_iso.X_thresholds_, dtype=float)
-ISO_Y = np.asarray(_meta_iso.y_thresholds_, dtype=float)
-ISO_EXPECTS_LOGIT = bool(ISO_X.min() < -0.01 or ISO_X.max() > 1.01)
+cnn_runner = CharCNNOnnxRunner("char_cnn_int8.onnx")
 
 REASON_TRANSLATIONS = {
     "has_punycode_label": "Uses Punycode (xn--) encoding often abused in lookalike domain spoofing",
     "uts39_mixed_script_level": "Mixes characters from different alphabets to mimic a trusted site",
     "confusable_char_count": "Contains visually deceptive homoglyph characters",
-    "skeleton_diff_ratio": "Hostname contains lookalike characters that differ from standard Latin text",
+    "skeleton_diff_ratio": "Hostname contains lookalike characters differing from standard Latin text",
     "brand_in_subdomain_not_etld": "Places a well-known brand name in a subdomain to disguise the real host",
     "max_brand_jw_sim_etld": "Domain name closely resembles a frequently impersonated brand (typosquatting)",
     "etld_is_exact_brand_match": "Domain structure mismatches expected official brand routing",
@@ -57,8 +61,8 @@ REASON_TRANSLATIONS = {
     "has_suspicious_keyword": "Contains credential-harvesting keywords (e.g., login, verify, banking)",
     "subdomain_has_suspicious_token": "Embeds sensitive account keywords inside the subdomain structure",
     "count_at": "Contains an '@' symbol that obscures the real destination server",
-    "entropy_url": "Exhibits unusually high URL character randomness typical of generated phishing links",
-    "entropy_host": "Hostname shows irregular character randomness typical of throwaway phishing domains",
+    "entropy_url": "Exhibits unusually high URL character randomness typical of generated links",
+    "entropy_host": "Hostname shows irregular character randomness typical of throwaway domains",
     "in_tranco_1m": "Domain does not appear in the Tranco Top-1M established site ranking",
     "in_tranco_100k": "Domain is outside the Tranco Top-100K high-trust websites",
     "url_length": "Unusually long URL structure commonly used to hide malicious paths",
@@ -72,21 +76,64 @@ REASON_TRANSLATIONS = {
     "count_underscore": "Unusual underscore pattern in the URL path or parameters",
     "count_slash": "Deeply nested URL directory path typical of credential-harvesting kits",
     "count_digits": "High number of digits typical of auto-generated phishing URLs",
-    "digit_ratio_url": "High proportion of digits in the URL typical of auto-generated phishing links",
+    "digit_ratio_url": "High proportion of digits in the URL typical of auto-generated links",
     "digit_ratio_host": "High proportion of digits in the hostname typical of throwaway domains",
     "count_subdomains": "Excessive subdomain nesting used to obscure the true registered domain",
-    "path_token_entropy_std": "High randomness variation across URL path segments typical of generated kits",
+    "path_token_entropy_std": "High randomness variation across URL path segments",
     "avg_to_max_token_len_ratio": "Irregular URL segment lengths indicative of obfuscated or padded paths",
 }
 
-# Prevent zero/inactive features from appearing as explanations
 MIN_EXPLAIN = {
     "has_punycode_label": 1, "uts39_mixed_script_level": 1, "confusable_char_count": 1,
     "brand_in_subdomain_not_etld": 1, "max_brand_jw_sim_etld": 0.80, "is_free_hosting_subdomain": 1,
     "double_encoded_flag": 1, "percent_encoded_chars": 2, "invisible_unicode_flag": 1,
     "has_ip_address": 1, "is_shortened": 1, "has_suspicious_keyword": 1,
-    "subdomain_has_suspicious_token": 1, "count_at": 1, "entropy_url": 4.2, "url_length": 55,
+    "subdomain_has_suspicious_token": 1, "count_at": 1, "entropy_url": 4.2,
+    "entropy_host": 3.5, "url_length": 55, "hostname_length": 24, "path_length": 25,
+    "count_slash": 4, "count_dots": 3, "count_hyphens": 2, "count_subdomains": 2,
+    "digit_ratio_url": 0.15, "digit_ratio_host": 0.20,
 }
+
+
+def build_counterfactual(url: str, feats: dict) -> str:
+    """Actionable counterfactual cue telling the user what a legitimate destination looks like."""
+    _load_assets()
+    target = url if url.lower().startswith(("http://", "https://")) else "http://" + url
+    try:
+        host = (urlparse(target).hostname or "").lower().rstrip(".")
+    except ValueError:
+        host = ""
+    ext = OFFLINE_TLD(host)
+    etld1 = ext.top_domain_under_public_suffix or host
+
+    if feats.get("has_ip_address"):
+        return f"This link connects directly to raw IP '{host}'. Legitimate services sign users in on registered domain names over HTTPS, never bare IP addresses."
+
+    lower_url = url.lower()
+    for b in _TOP_BRANDS:
+        if b in lower_url and b != (ext.domain or "").lower():
+            return f"This URL references '{b}', but the real destination domain is '{etld1}'. Official {b.capitalize()} pages end strictly in '{b}.com' (or verified regional domains)."
+
+    if feats.get("has_punycode_label") or feats.get("confusable_char_count", 0) > 0:
+        return f"The address '{etld1}' uses internationalized lookalike characters. Navigate manually by typing the official ASCII domain name into your address bar."
+
+    if feats.get("is_free_hosting_subdomain"):
+        return f"This page is hosted on a free public subdomain ('{etld1}'). Verify that the organization officially hosts login pages here before entering credentials."
+
+    if feats.get("in_tranco_1m") == 0:
+        return f"The registered domain '{etld1}' is unranked in the Tranco Top-1M. Only enter passwords if you independently recognize and trust '{etld1}'."
+
+    return f"Verify that '{etld1}' is the exact organization you intend to interact with before entering sensitive credentials."
+
+
+def merge_spans(det_spans: list[dict], neural_spans: list[dict]) -> list[dict]:
+    """Keep deterministic high-priority spans first; append non-overlapping neural CAM spans."""
+    merged = list(det_spans)
+    for ns in neural_spans:
+        overlaps = any(not (ns["end"] <= ds["start"] or ns["start"] >= ds["end"]) for ds in merged)
+        if not overlaps:
+            merged.append(ns)
+    return merged[:6]
 
 
 class URLRequest(BaseModel):
@@ -97,10 +144,10 @@ class URLRequest(BaseModel):
 def health():
     return {
         "status": "ok",
-        "version": "2.1",
+        "version": "3.0",
+        "architecture": "CatBoost+LGBM+EBM+CharCNN-ONNX",
         "q0": Q0,
         "q1": Q1,
-        "iso_expects_logit": ISO_EXPECTS_LOGIT,
     }
 
 
@@ -114,10 +161,12 @@ def predict_url(req: URLRequest):
             "verdict": "safe",
             "probability": 0.01,
             "calibrated_prob": 0.01,
+            "char_cnn_prob": 0.01,
             "conformal_set": [0],
             "reasons": [],
             "top_reasons": [],
             "deterministic_spans": [],
+            "counterfactual": "",
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
 
@@ -129,34 +178,23 @@ def predict_url(req: URLRequest):
     X_num = X_df[NUM_FEATS].copy()
     X_num[TE_COLS] = te.transform(X_df[CAT_FEATS])
 
-    stack_in = np.column_stack([
-        cb_model.predict_proba(X_df)[:, 1],
-        lgb_model.predict_proba(X_num)[:, 1],
-        ebm_model.predict_proba(X_num)[:, 1],
-    ])
+    p_cb = float(cb_model.predict_proba(X_df)[0, 1])
+    p_lgb = float(lgb_model.predict_proba(X_num)[0, 1])
+    p_ebm = float(ebm_model.predict_proba(X_num)[0, 1])
+    p_cnn, neural_spans = cnn_runner.predict_one_with_spans(req.url)
 
-    raw_logit = float(np.dot(stack_in[0], META_COEF) + META_INTERCEPT)
-    cal_input = raw_logit if ISO_EXPECTS_LOGIT else float(1.0 / (1.0 + np.exp(-raw_logit)))
-    prob = float(np.clip(np.interp(cal_input, ISO_X, ISO_Y), 0.0, 1.0))
+    raw_logit = float(np.dot([p_cb, p_lgb, p_ebm, p_cnn], META_COEF) + META_INTERCEPT)
+    prob = float(np.clip(np.interp(raw_logit, ISO_X, ISO_Y), 0.0, 1.0))
 
-    # Mondrian 3-tier conformal gate
     in_0 = prob <= Q0
     in_1 = (1.0 - prob) <= Q1
     cset = [y for y, keep in ((0, in_0), (1, in_1)) if keep]
-    if cset == [0]:
-        verdict = "safe"
-    elif cset == [1]:
-        verdict = "phishing"
-    else:
-        verdict = "suspicious"
+    verdict = "safe" if cset == [0] else "phishing" if cset == [1] else "suspicious"
 
-    # Native glass-box EBM exact additive attributions (0 ms SHAP overhead)
     term_scores = ebm_model.eval_terms(X_num)[0]
     contributions = []
     for name, val in zip(ebm_model.term_names_, term_scores):
-        if " & " in name:
-            continue
-        if val <= 0:
+        if " & " in name or val <= 0:
             continue
         raw_val = feats.get(name, 1)
         if name in ("in_tranco_1m", "in_tranco_100k") and raw_val == 1:
@@ -166,21 +204,39 @@ def predict_url(req: URLRequest):
         contributions.append((name, float(val)))
 
     contributions.sort(key=lambda x: x[1], reverse=True)
+    max_imp = contributions[0][1] if contributions else 1.0
     top_reasons = [
-        {"feature": f, "impact": round(v, 3), "text": REASON_TRANSLATIONS.get(f, f)}
+        {
+            "feature": f,
+            "impact": round(v, 3),
+            "bar_pct": int(min(100, max(12, round((v / max(max_imp, 1e-6)) * 100)))),
+            "text": REASON_TRANSLATIONS.get(f, f),
+        }
         for f, v in contributions[:3]
     ]
+
+    if p_cnn >= 0.75 and len(top_reasons) < 3:
+        top_reasons.append({
+            "feature": "char_cnn_sequence",
+            "impact": round(p_cnn, 3),
+            "bar_pct": int(round(p_cnn * 100)),
+            "text": f"Neural character-sequence model flagged suspicious URL morphology ({int(round(p_cnn * 100))}%)",
+        })
+
     plain_reasons = [r["text"] for r in top_reasons]
-    spans = locate_suspicious_spans(req.url) if verdict != "safe" else []
+    spans = merge_spans(locate_suspicious_spans(req.url), neural_spans) if verdict != "safe" else []
+    counterfactual = build_counterfactual(req.url, feats) if verdict != "safe" else ""
 
     return {
         "url": req.url,
         "verdict": verdict,
         "probability": round(prob, 4),
         "calibrated_prob": round(prob, 4),
+        "char_cnn_prob": round(p_cnn, 4),
         "conformal_set": cset,
         "reasons": plain_reasons,
         "top_reasons": top_reasons,
         "deterministic_spans": spans,
+        "counterfactual": counterfactual,
         "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
     }

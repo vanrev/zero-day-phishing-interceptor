@@ -11,3 +11,4 @@ interpret>=0.6.0
 tldextract>=5.1.0
 rapidfuzz>=3.9.0
 pyfusefilter>=0.2.0
+onnxruntime>=1.19.0

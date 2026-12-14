@@ -26,6 +26,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const badgeStyle = verdict === "suspicious" ? 'style="background:#d97706;color:#fff;"' : "";
   const rawProb = data.calibrated_prob ?? data.probability ?? 0;
   const pct = Math.round(rawProb * 100);
+  const cnnMeta = typeof data.char_cnn_prob === "number"
+    ? ` | Char-CNN: ${Math.round(data.char_cnn_prob * 100)}%`
+    : "";
   const reasons = (data.reasons || []).map((r) => `<li>${r}</li>`).join("");
 
   container.innerHTML = `
@@ -33,6 +36,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     <div class="url">${data.url}</div>
     <strong>Top Explainability Contributors:</strong>
     <ul>${reasons || "<li>Normal URL structure</li>"}</ul>
-    ${data.latency_ms ? `<div class="meta">Inference Latency: ${data.latency_ms} ms</div>` : ""}
+    ${data.counterfactual ? `<div class="meta" style="color:#7dd3fc;">${data.counterfactual}</div>` : ""}
+    ${data.latency_ms ? `<div class="meta">Latency: ${data.latency_ms} ms${cnnMeta}</div>` : ""}
   `;
 });
