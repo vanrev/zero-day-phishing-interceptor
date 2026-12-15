@@ -1,9 +1,15 @@
+function escapeHTML(str) {
+  return String(str ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const container = document.getElementById("content");
 
   if (!tab || !tab.url || !tab.url.startsWith("http")) {
-    container.innerHTML = `<div class="url">Open an HTTP/HTTPS webpage to inspect its URL.</div>`;
+    container.innerHTML = `<div class="section"><p class="muted">Open any webpage to inspect it.</p></div>`;
     return;
   }
 
@@ -11,32 +17,57 @@ document.addEventListener("DOMContentLoaded", async () => {
   const data = stored[`tab_${tab.id}`];
 
   if (!data) {
-    container.innerHTML = `<div class="url">${tab.url}</div><div>Reload page to run inspection.</div>`;
+    container.innerHTML = `
+      <div class="section">
+        <p class="muted">Reload this page to run inspection.</p>
+        <div class="host">${escapeHTML(tab.url)}</div>
+      </div>
+    `;
     return;
   }
 
   if (data.error) {
-    container.innerHTML = `<div class="badge danger">Offline</div><div class="url">${data.error}</div>`;
+    container.innerHTML = `
+      <div class="section danger">
+        <div class="status-row"><span class="state"><span class="dot"></span>Error</span></div>
+        <p class="muted" style="margin-top:6px;">${escapeHTML(data.error)}</p>
+      </div>
+    `;
     return;
   }
 
   const verdict = data.verdict || "safe";
-  const badgeClass = verdict === "phishing" ? "danger" : verdict === "suspicious" ? "warning" : "safe";
-  const badgeLabel = verdict === "phishing" ? "PHISHING" : verdict === "suspicious" ? "SUSPICIOUS" : "SAFE";
-  const badgeStyle = verdict === "suspicious" ? 'style="background:#d97706;color:#fff;"' : "";
-  const rawProb = data.calibrated_prob ?? data.probability ?? 0;
-  const pct = Math.round(rawProb * 100);
-  const cnnMeta = typeof data.char_cnn_prob === "number"
-    ? ` | Char-CNN: ${Math.round(data.char_cnn_prob * 100)}%`
+  const cls = verdict === "phishing" ? "danger" : verdict === "suspicious" ? "warning" : "safe";
+  const title = verdict === "phishing" ? "Blocked" : verdict === "suspicious" ? "Caution" : "Safe";
+  const listCls = verdict === "phishing" ? "danger-list" : verdict === "suspicious" ? "warn-list" : "";
+  const pct = Math.round((data.calibrated_prob ?? data.probability ?? 0) * 100);
+
+  let hostLabel = data.url;
+  try { hostLabel = new URL(data.url).hostname; } catch (_) {}
+
+  const reasons = Array.isArray(data.reasons) ? data.reasons.slice(0, 3) : [];
+  const reasonsBlock = reasons.length
+    ? `<div class="section"><div class="label">Why it was flagged</div><ul class="${listCls}">${reasons.map((r) => `<li>${escapeHTML(r)}</li>`).join("")}</ul></div>`
+    : `<div class="section"><p class="muted">No threats detected on this domain.</p></div>`;
+
+  const leftMeta = data.latency_ms != null ? `${data.latency_ms} ms · On-device` : "On-device";
+  const rightMeta = typeof data.char_cnn_prob === "number"
+    ? `CNN ${Math.round(data.char_cnn_prob * 100)}%`
     : "";
-  const reasons = (data.reasons || []).map((r) => `<li>${r}</li>`).join("");
 
   container.innerHTML = `
-    <div class="badge ${badgeClass}" ${badgeStyle}>${badgeLabel} (${pct}% Risk)</div>
-    <div class="url">${data.url}</div>
-    <strong>Top Explainability Contributors:</strong>
-    <ul>${reasons || "<li>Normal URL structure</li>"}</ul>
-    ${data.counterfactual ? `<div class="meta" style="color:#7dd3fc;">${data.counterfactual}</div>` : ""}
-    ${data.latency_ms ? `<div class="meta">Latency: ${data.latency_ms} ms${cnnMeta}</div>` : ""}
+    <div class="section ${cls}">
+      <div class="status-row">
+        <span class="state"><span class="dot"></span>${title}</span>
+        <span class="pct">${pct}% risk</span>
+      </div>
+      <div class="host" title="${escapeHTML(data.url)}">${escapeHTML(hostLabel)}</div>
+    </div>
+    ${reasonsBlock}
+    <div class="footer">
+      <span>${escapeHTML(leftMeta)}</span>
+      <span>${escapeHTML(rightMeta)}</span>
+    </div>
   `;
 });
+// END popup.js
